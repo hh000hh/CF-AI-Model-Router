@@ -7782,7 +7782,7 @@ async function handleDateTimeQuery(
   else if (text.includes("后天")) {
     offset = 2;
   }
-  else if (text.includes("明天")) {
+  else if (text.includes("明天") || text.includes("明日")) {
     offset = 1;
   }
   else if (text.includes("大大前天")) {
