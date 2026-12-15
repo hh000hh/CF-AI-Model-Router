@@ -375,41 +375,6 @@ main = "src/cf-ai-router.js"
 
 ---
 
-# Release Highlights
-
-## v1.1.1
-
-### Fixed
-
-- Fixed stock query false-positive routing
-- Fixed crypto routing conflicts
-- Fixed BTC / ETH / SOL / DOGE symbol matching
-- Fixed exchange-rate SSE streaming
-- Fixed stock SSE streaming
-- Fixed Hermes EmptyStreamError
-- Fixed Provider Service Error handling
-
-### Refactor
-
-- Added `replyText()` helper
-- Unified streaming and non-streaming responses
-- Improved router stability
-- Synced runtime entry files
-
-### Verified
-
-```text
-AI Chat
-Weather
-Exchange Rates
-Stocks
-Crypto
-Hermes WeChat
-SSE Streaming
-```
-
----
-
 # Repository
 
 ```text
