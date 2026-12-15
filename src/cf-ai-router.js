@@ -239,7 +239,7 @@ export default {
       trimmedMessages =
         trimMessages(
           trimmedMessages,
-          6000
+          Array.isArray(body.tools) && body.tools.length > 0 ? 24000 : 6000
         );
 
       // =============================
@@ -519,10 +519,12 @@ export default {
         trimmedMessages
           .filter(
             m =>
+              m.role === "system" ||
               m.role === "user" ||
               m.role === "assistant" ||
               m.role === "tool"
           )
+          .map(m => m.role === "system" && typeof m.content === "string" && m.content.length > 3000 ? { ...m, content: m.content.slice(0, 3000) } : m)
           .slice(-20);
 
       console.error(
@@ -704,6 +706,8 @@ export default {
         "TOOLS_COUNT=" +
         tools.length
       );
+      const hasToolResult = trimmedMessages.some(m => m.role === "tool");
+      if (tools.length > 0 && !hasToolResult && (isChatQuery(query, env) || query.trim().length <= 20)) { console.error("HERMES_SIMPLE_CHAT_DROP_TOOLS=" + tools.length); tools = []; }
 
       const temperature =
         typeof body.temperature === "number"
