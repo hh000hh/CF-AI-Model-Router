@@ -8200,7 +8200,11 @@ function isDateTimeQuery(
 
   const text =
     String(query || "")
-      .trim();
+      .trim()
+      .replace(
+        /[，,。.!！?？~～\s]+$/g,
+        ""
+      );
 
   const maxLength =
     Number(
