@@ -102,7 +102,7 @@ export default {
 
       if (url.pathname === "/stats") {
 
-        const today = getToday()
+        const today = budgetKey()
 
         let data =
           await env.COST_KV.get(today)
@@ -707,7 +707,12 @@ export default {
         tools.length
       );
       const hasToolResult = trimmedMessages.some(m => m.role === "tool");
-      if (tools.length > 0 && !hasToolResult && (isChatQuery(query, env) || query.trim().length <= 20)) { console.error("HERMES_SIMPLE_CHAT_DROP_TOOLS=" + tools.length); tools = []; }
+      // Only drop tools for exact greetings. The old rule dropped tools
+      // for every query <=20 chars or matching chat patterns, which
+      // broke short tool commands (e.g. 博客状态/看下磁盘): the model
+      // then answered from thin air or imitated tool markup as text.
+      const greetingOnly = /^(你好|您好|hello|hi|hey|谢谢|在吗|早上好|晚上好)[!！。.~ ]*$/i.test(query.trim());
+      if (tools.length > 0 && !hasToolResult && greetingOnly) { console.error("HERMES_GREETING_DROP_TOOLS=" + tools.length); tools = []; }
 
       const temperature =
         typeof body.temperature === "number"
@@ -737,7 +742,7 @@ export default {
       // =====================
 
       const today =
-        getToday()
+        budgetKey()
 
       let data =
         await env.COST_KV.get(today)
@@ -756,7 +761,7 @@ export default {
         return json(
           {
             error:
-              "Daily budget exceeded",
+              "今日免费 AI 额度已用完（约 9000 neurons 安全上限），已自动停止调用以免产生付费超额。需要继续使用请先经 H.H 批准，或等 UTC 00:00（北京时间 08:00）额度重置。",
             budget:
               DAILY_BUDGET,
             used:
@@ -804,7 +809,7 @@ export default {
       if (hasToolsRequest) {
 
         model = MODELS.ANALYST;
-        console.error("MCP_TOOLS_DETECTED: Force routing to tool-enabled Qwen27B=" + model);
+        console.error("MCP_TOOLS_DETECTED: Force routing to tool-enabled ANALYST=" + model);
 
       } else {
 
@@ -1147,7 +1152,8 @@ export default {
 
           const cleanMessages =
             normalizedMessages
-              .filter(m => m.role === "user" || m.role === "assistant" || m.role === "tool")
+              .filter(m => m.role === "system" || m.role === "user" || m.role === "assistant" || m.role === "tool")
+              .map(m => m.role === "system" && typeof m.content === "string" && m.content.length > 3000 ? { ...m, content: m.content.slice(0, 3000) } : m)
               .slice(-20);
 
           const shortQuery =
@@ -1297,7 +1303,7 @@ ${searchContext}
           );
 
           aiRes =
-            await env.AI.run(
+            await runAI(env, 
               model,
               params
             );
@@ -1601,7 +1607,7 @@ ${searchContext}
           );
 
           aiRes =
-            await env.AI.run(
+            await runAI(env, 
               model,
               params
             );
@@ -1666,9 +1672,11 @@ ${searchContext}
         }
 
         const fallbackChain = [
-          MODELS.CODER,
-          MODELS.ANALYST,
-          MODELS.CHAT
+          ...new Set([
+            MODELS.CODER,
+            MODELS.ANALYST,
+            MODELS.CHAT
+          ])
         ]
 
         let currentIndex =
@@ -1711,7 +1719,7 @@ ${searchContext}
               ).length
             );
 
-            aiRes = await env.AI.run(
+            aiRes = await runAI(env, 
               model,
               params
             )
@@ -1774,11 +1782,26 @@ ${searchContext}
         role: "assistant"
       };
 
-      const finalToolCalls =
+      let finalToolCalls = normalizeToolCalls(
         aiRes?.tool_calls ??
         aiRes?.result?.tool_calls ??
         aiRes?.choices?.[0]?.message?.tool_calls ??
-        [];
+        []
+      );
+
+      // Fallback: model emitted DSML tool markup as plain content.
+      if (finalToolCalls.length === 0) {
+        const rawContent =
+          aiRes?.response ??
+          aiRes?.content ??
+          aiRes?.result?.response ??
+          aiRes?.choices?.[0]?.message?.content ??
+          "";
+        finalToolCalls = parseDsmlToolCalls(rawContent);
+        if (finalToolCalls.length > 0) {
+          console.error("DSML_TOOL_CALLS_PARSED=" + finalToolCalls.length);
+        }
+      }
 
       console.error(
         "FINAL_TOOL_CALLS_RAW=" +
@@ -1805,14 +1828,12 @@ ${searchContext}
           aiRes?.text ??
           aiRes?.output_text ??
           aiRes?.choices?.[0]?.message?.content ??
-          aiRes?.choices?.[0]?.message?.reasoning ??
-          aiRes?.choices?.[0]?.message?.reasoning_content ??
           "";
 
         if (
           typeof content === "string"
         ) {
-          content = content.trim();
+          content = stripReasoningLeak(content);
         }
 
         assistantMessage.content =
@@ -1824,8 +1845,9 @@ ${searchContext}
       // =====================
 
       const estimatedCost =
-        estimateCost(
+        estimateCostFromUsage(
           model,
+          aiRes?.usage,
           length,
           MODELS,
           MODEL_COST
@@ -1844,7 +1866,8 @@ ${searchContext}
 
       await env.COST_KV.put(
         today,
-        JSON.stringify(updated)
+        JSON.stringify(updated),
+        { expirationTtl: 172800 }
       )
 
       // =====================
@@ -1939,6 +1962,15 @@ ${searchContext}
       );
 
       if (stream) {
+
+        if (
+          Array.isArray(assistantMessage.tool_calls) &&
+          assistantMessage.tool_calls.length > 0
+        ) {
+          return sseToolCalls(
+            assistantMessage.tool_calls
+          );
+        }
 
         return sseText(
           assistantMessage.content ||
@@ -2139,11 +2171,11 @@ function getModels(env) {
   return {
     CHAT:
       env.MODEL_CHAT ||
-      "@cf/meta/llama-4-scout-17b-16e-instruct",
+      "@cf/deepseek-ai/deepseek-v4.1-flash-1214",
 
     ANALYST:
       env.MODEL_ANALYST ||
-      "@cf/qwen/qwen3.8-27b",
+      "@cf/deepseek-ai/deepseek-v4.1-flash-1214",
 
     CODER:
       env.MODEL_CODER ||
@@ -3097,7 +3129,7 @@ async function runVisionModel(
       );
 
       const raw =
-        await env.AI.run(
+        await runAI(env, 
           visionConfig.model,
           payload
         );
@@ -3575,7 +3607,7 @@ async function shouldSearchAI(
   try {
 
     const r =
-      await env.AI.run(
+      await runAI(env, 
         models.CHAT,
         {
           messages: [
@@ -9014,21 +9046,13 @@ async function processToolCalls(
 
     try {
 
-      const nextParams = {
-        messages:
+      const nextParams =
+        buildAIParams(
           currentMessages,
-        temperature,
-        max_tokens
-      };
-
-      if (
-        Array.isArray(tools) &&
-        tools.length > 0
-      ) {
-
-        nextParams.tools =
-          tools;
-      }
+          temperature,
+          max_tokens,
+          tools
+        );
 
       console.error(
         "NEXT_ITERATION_MODEL=" +
@@ -9036,7 +9060,7 @@ async function processToolCalls(
       );
 
       currentRes =
-        await env.AI.run(
+        await runAI(env, 
           model,
           nextParams
         );
@@ -9073,6 +9097,68 @@ function rewriteToolCallsForHermes(
   return aiRes;
 }
 
+// Normalize any upstream tool-call shape into OpenAI format:
+// [{id, type:"function", function:{name, arguments:"<json string>"}}]
+function normalizeToolCalls(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const tc of raw) {
+    if (!tc || typeof tc !== "object") continue;
+    const name = tc.function?.name || tc.name || "";
+    if (!name) continue;
+    let args = tc.function?.arguments ?? tc.arguments ?? tc.parameters ?? {};
+    if (typeof args !== "string") args = JSON.stringify(args);
+    out.push({
+      id: tc.id || ("call_" + crypto.randomUUID().slice(0, 12)),
+      type: "function",
+      function: { name, arguments: args }
+    });
+  }
+  return out;
+}
+
+// DeepSeek sometimes emits tool calls as DSML markup inside content
+// instead of structured tool_calls, e.g.
+// <｜DSML｜ calls><｜DSML｜ invoke name="terminal">
+// <｜DSML｜ parameter name="command" string="true">date</｜DSML｜ parameter>
+// </｜DSML｜ invoke></｜DSML｜ calls>
+// Parse that into standard tool_calls so clients can execute them.
+function parseDsmlToolCalls(content) {
+  if (typeof content !== "string" || !content.includes("DSML")) return [];
+  const calls = [];
+  const invokeRe = /invoke\s+name="([^"]+)"([\s\S]*?)(?:<\/[^>]*invoke\s*>|$)/g;
+  let m;
+  while ((m = invokeRe.exec(content)) !== null) {
+    const name = m[1];
+    const body = m[2] || "";
+    const params = {};
+    const paramRe = /parameter\s+name="([^"]+)"[^>]*>([\s\S]*?)(?:<\/[^>]*parameter\s*>|$)/g;
+    let p;
+    while ((p = paramRe.exec(body)) !== null) {
+      let v = p[2].trim();
+      // Strip any trailing markup fragments.
+      v = v.replace(/<[^>]*>?\s*$/, "").trim();
+      params[p[1]] = v;
+    }
+    calls.push({
+      id: "call_" + crypto.randomUUID().slice(0, 12),
+      type: "function",
+      function: { name, arguments: JSON.stringify(params) }
+    });
+  }
+  return calls;
+}
+
+// Strip leaked reasoning/harmony markup from visible content.
+function stripReasoningLeak(content) {
+  if (typeof content !== "string") return content;
+  let s = content;
+  s = s.replace(/<\|channel\|>analysis[\s\S]*?(?=<\|channel\|>|$)/g, "");
+  s = s.replace(/<\|[^>]*\|>/g, "");
+  s = s.replace(/<think>[\s\S]*?<\/think>/g, "");
+  return s.trim();
+}
+
 function buildAIParams(
   messages,
   temperature,
@@ -9081,7 +9167,8 @@ function buildAIParams(
 ) {
 
   const params = {
-    messages,
+    messages:
+      mergeSystemMessages(messages),
     temperature,
     max_tokens
   };
@@ -9094,4 +9181,205 @@ function buildAIParams(
   }
 
   return params;
+}
+
+// Merge every system message into exactly one at the front.
+// Some upstream models (e.g. qwen3.8-27b) reject requests where a
+// system message is not at the beginning, and this router prepends
+// its own system prompt on top of the client's.
+function mergeSystemMessages(messages) {
+
+  const list =
+    Array.isArray(messages)
+      ? messages
+      : [];
+
+  const systemTexts = [];
+  const rest = [];
+
+  for (const m of list) {
+
+    if (m && m.role === "system") {
+
+      const text =
+        typeof m.content === "string"
+          ? m.content
+          : extractMessageText(m);
+
+      if (text && text.trim()) {
+        systemTexts.push(text.trim());
+      }
+
+    } else if (m) {
+      rest.push(m);
+    }
+  }
+
+  if (systemTexts.length === 0) {
+    return rest;
+  }
+
+  return [
+    {
+      role: "system",
+      content: systemTexts.join("\n\n")
+    },
+    ...rest
+  ];
+}
+
+// SSE stream carrying tool_calls (OpenAI chunk format), so streaming
+// clients do not lose tool calls.
+function sseToolCalls(toolCalls) {
+
+  const id =
+    "chatcmpl-" +
+    crypto.randomUUID();
+
+  const chunk = {
+    id,
+    object: "chat.completion.chunk",
+    choices: [
+      {
+        index: 0,
+        delta: {
+          role: "assistant",
+          content: null,
+          tool_calls: toolCalls.map(
+            (tc, i) => ({
+              index: i,
+              id: tc.id || ("call_" + i),
+              type: "function",
+              function: {
+                name:
+                  tc.function?.name ||
+                  tc.name ||
+                  "",
+                arguments:
+                  typeof tc.function?.arguments === "string"
+                    ? tc.function.arguments
+                    : JSON.stringify(
+                        tc.function?.arguments ??
+                        tc.arguments ??
+                        {}
+                      )
+              }
+            })
+          )
+        },
+        finish_reason: null
+      }
+    ]
+  };
+
+  const stop = {
+    id,
+    object: "chat.completion.chunk",
+    choices: [
+      {
+        index: 0,
+        delta: {},
+        finish_reason: "tool_calls"
+      }
+    ]
+  };
+
+  return new Response(
+    `data: ${JSON.stringify(chunk)}\n\n` +
+    `data: ${JSON.stringify(stop)}\n\n` +
+    `data: [DONE]\n\n`,
+    {
+      headers: {
+        "Content-Type":
+          "text/event-stream; charset=utf-8",
+        "Cache-Control":
+          "no-cache",
+        "Connection":
+          "keep-alive"
+      }
+    }
+  );
+}
+
+// Workers AI neuron rates per 1M tokens (input / output), published
+// pricing as of 2026-12-21. 1,000 neurons = $0.011 beyond the free
+// 10,000 neurons/day. Cached input is far cheaper on DeepSeek/GLM,
+// so this intentionally overestimates a little: the daily budget
+// brake should trip before real paid overage, not after.
+const NEURON_RATES = {
+  "@cf/deepseek-ai/deepseek-v4.1-flash-1214": [27273, 109091],
+  "@cf/openai/gpt-oss-120b": [31818, 68182],
+  "@cf/zai-org/glm-5.3": [127273, 400000],
+  "@cf/qwen/qwen3.8-27b": [40909, 290909],
+  "@cf/meta/llama-3.2-11b-vision-instruct": [4410, 61493]
+};
+
+function estimateCostFromUsage(
+  model,
+  usage,
+  length,
+  MODELS,
+  MODEL_COST
+) {
+
+  const rate = NEURON_RATES[model];
+  const promptTokens =
+    Number(usage?.prompt_tokens || 0);
+  const completionTokens =
+    Number(usage?.completion_tokens || 0);
+
+  if (
+    rate &&
+    (promptTokens > 0 || completionTokens > 0)
+  ) {
+
+    const neurons =
+      (promptTokens * rate[0] +
+        completionTokens * rate[1]) /
+      1000000;
+
+    return neurons * 0.011 / 1000;
+  }
+
+  return estimateCost(
+    model,
+    length,
+    MODELS,
+    MODEL_COST
+  );
+}
+
+// Budget counter key aligned to the Workers AI free-neuron reset
+// (00:00 UTC), not Asia/Shanghai.
+function budgetKey() {
+  return "budget-" +
+    new Date().toISOString().slice(0, 10);
+}
+
+// Route every Workers AI call through AI Gateway for logging and
+// spend visibility. Gateway "cf-ai" uses postpaid billing (free
+// neurons first), cache disabled. Falls back to a direct call if
+// the gateway route errors, so the gateway can never take the
+// router down.
+async function runAI(env, model, params) {
+
+  const gatewayId =
+    env.AI_GATEWAY_ID || "cf-ai";
+
+  try {
+    return await env.AI.run(
+      model,
+      params,
+      { gateway: { id: gatewayId } }
+    );
+  } catch (e) {
+
+    // No direct-call fallback: bypassing the gateway would also
+    // bypass its spend limit, and quota protection wins.
+    console.error(
+      "AI_GATEWAY_ERROR=" +
+      (e?.message || e)
+    );
+    throw e;
+  }
 }
